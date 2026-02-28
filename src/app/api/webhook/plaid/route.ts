@@ -1,16 +1,42 @@
 // ============================================================
 // POST /api/webhook/plaid — Idempotent Plaid webhook handler
 // ============================================================
-// Processes incoming webhooks from Plaid's transaction sync service.
 //
-// KEY DESIGN DECISIONS:
-// 1. No tenant header required — webhooks arrive from Plaid without
-//    user context. Tenant is resolved from the item_id via DB lookup.
-// 2. Idempotency is guaranteed at the database level using the
-//    process_webhook_event() RPC function (see 003_functions.sql).
-//    Two concurrent requests with the same key will never both succeed.
-// 3. The webhook secret is validated before any processing to prevent
-//    unauthorized webhook deliveries.
+// WEBHOOK RELIABILITY & IDEMPOTENCY STRATEGY:
+//
+// Plaid (and most financial webhook providers) can send the same
+// webhook multiple times — on retries, network hiccups, or their
+// own deduplication failures. If we process the same webhook twice,
+// users see duplicate transactions. This endpoint guarantees
+// exactly-once processing through a multi-layer strategy:
+//
+//   1. IDEMPOTENCY KEY: Each webhook gets a unique key derived from
+//      its payload (webhook_type + webhook_code + item_id), or an
+//      explicit key if provided. This key is the dedup identifier.
+//
+//   2. DATABASE-LEVEL ATOMICITY: The process_webhook_event() RPC
+//      (see 003_functions.sql) uses INSERT...ON CONFLICT DO NOTHING
+//      on the unique idempotency_key. Two concurrent requests with
+//      the same key: first one wins, second gets 'duplicate'. This
+//      is race-condition safe — no application-level locking needed.
+//
+//   3. APPLICATION FALLBACK: If the RPC fails with error code 23505
+//      (unique_violation), we treat it as an idempotent success.
+//      Belt and suspenders.
+//
+// TENANT RESOLUTION WITHOUT JWT:
+//   Webhooks arrive from Plaid, not from an authenticated user.
+//   Plaid doesn't know about our tenant model. So we resolve the
+//   tenant by looking up the item_id in our plaid_items table:
+//     item_id → plaid_items.tenant_id → route to correct tenant
+//   This lookup uses the service role client (no RLS) because no
+//   tenant context exists yet at this point in the pipeline.
+//
+// SECURITY:
+//   - Webhook secret is validated BEFORE any processing
+//   - If WEBHOOK_SECRET is not configured, ALL webhooks are rejected
+//   - Unknown item_ids return 404 (not processed, logged for debugging)
+//   - The full webhook payload is stored in webhook_events for replay
 // ============================================================
 
 import { NextResponse } from 'next/server';
@@ -31,7 +57,8 @@ export async function POST(
   const meta = { requestId, timestamp };
 
   try {
-    // Validate webhook secret — rejects all requests if WEBHOOK_SECRET is not configured
+    // Validate webhook secret — rejects ALL requests if WEBHOOK_SECRET is not configured.
+    // This is a fail-closed security pattern: misconfiguration = deny all, not allow all.
     const expectedSecret = process.env.WEBHOOK_SECRET;
     if (!expectedSecret) {
       console.error(`[${requestId}] WEBHOOK_SECRET environment variable is not set`);
@@ -87,7 +114,9 @@ export async function POST(
       );
     }
 
-    // Resolve tenant from item_id (no tenant header on webhooks)
+    // Resolve tenant from item_id — this is the critical mapping between
+    // Plaid's external identifier and our internal tenant model.
+    // See lib/tenant.ts for the security analysis of this lookup.
     const tenantId = await resolveTenantFromItemId(body.item_id);
     if (!tenantId) {
       console.error(`[${requestId}] Unknown item_id: ${body.item_id}`);
@@ -104,13 +133,17 @@ export async function POST(
       );
     }
 
-    // Compute idempotency key from webhook payload
-    // If the caller provides an explicit key, use it; otherwise derive from payload fields
+    // Compute idempotency key from webhook payload.
+    // If the caller provides an explicit key, use it; otherwise derive
+    // from payload fields. In production with real Plaid, you'd use
+    // Plaid's own webhook_id or a hash of the payload as the key.
     const idempotencyKey =
       body.idempotency_key ??
       `${body.webhook_type}:${body.webhook_code}:${body.item_id}`;
 
-    // Atomic idempotent insert via database RPC
+    // Atomic idempotent insert via database RPC.
+    // This calls process_webhook_event() which uses INSERT...ON CONFLICT
+    // to guarantee exactly-once processing even under concurrent delivery.
     const serviceClient = createServiceClient();
     const { data: rpcResult, error: rpcError } = await serviceClient.rpc(
       'process_webhook_event',
@@ -125,7 +158,7 @@ export async function POST(
     );
 
     if (rpcError) {
-      // Handle unique constraint violation as idempotent success
+      // Handle unique constraint violation as idempotent success (belt and suspenders)
       if (rpcError.code === '23505') {
         return NextResponse.json({
           success: true,
@@ -136,6 +169,7 @@ export async function POST(
       throw rpcError;
     }
 
+    // Validate the RPC response shape before using it
     const result = rpcResult as Record<string, unknown> | null;
     if (!result || typeof result.status !== 'string' || typeof result.event_id !== 'string') {
       throw new Error('Unexpected response from process_webhook_event RPC');
@@ -143,8 +177,12 @@ export async function POST(
     const eventId = result.event_id as string;
     const isDuplicate = result.status === 'duplicate';
 
-    // If this is a new event, mark it as completed
-    // In production, this would trigger actual transaction sync with Plaid
+    // If this is a new event, mark it as completed.
+    // PRODUCTION: This is where you'd trigger actual transaction sync:
+    //   1. Call Plaid's /transactions/sync endpoint with the access_token
+    //   2. Reconcile new/modified/removed transactions
+    //   3. Apply duplicate suppression via (tenant_id, plaid_transaction_id) unique constraint
+    //   4. Handle pending → posted transitions without losing the original record
     if (!isDuplicate) {
       await serviceClient.rpc('complete_webhook_event', {
         p_event_id: eventId,

@@ -1,20 +1,38 @@
 // ============================================================
 // Supabase client factory — Multi-tenant isolation (Option B)
 // ============================================================
+//
 // ARCHITECTURE DECISION: Option B — Explicit tenant filtering
 //
-// In production, tenant isolation would be driven by JWT custom claims:
-//   1. User authenticates → JWT includes app_metadata.tenant_id
-//   2. Supabase sets app.current_tenant_id GUC from the JWT
-//   3. RLS policies (see 001_schema.sql) enforce isolation automatically
+// This demo uses the service role client with explicit .eq('tenant_id')
+// filters on every query. Here's why, and how it maps to production:
 //
-// For this demo, we use the service role client (which bypasses RLS)
-// and enforce isolation at the application layer by adding explicit
-// .eq('tenant_id', tenantId) filters to every query. This approach:
-//   - Works without a full auth flow (no JWTs needed for demo)
-//   - Demonstrates the isolation pattern clearly in application code
-//   - The RLS policies in 001_schema.sql are still correct and would
-//     activate in production with proper JWT configuration
+// DEMO (current):
+//   x-tenant-id header → createTenantContext(tenantId) → .eq('tenant_id')
+//   The service role bypasses RLS, so isolation is enforced in app code.
+//
+// PRODUCTION (how this evolves):
+//   1. User authenticates via Supabase Auth (email, OAuth, etc.)
+//   2. On signup, set app_metadata.tenant_id in the JWT:
+//        await supabase.auth.admin.updateUserById(userId, {
+//          app_metadata: { tenant_id: tenantId }
+//        });
+//   3. Supabase PostgREST automatically sets the GUC:
+//        SET LOCAL app.current_tenant_id = jwt.app_metadata.tenant_id
+//   4. RLS policies (001_schema.sql) enforce isolation at the DB level
+//   5. Application code uses the anon client — no .eq() needed
+//   6. Even if app code has a bug and omits a filter, RLS blocks it
+//
+// THREE LAYERS OF DEFENSE (defense in depth):
+//   Layer 1: RLS policies → DB-level row filtering (production)
+//   Layer 2: FK constraints → prevent cross-tenant references
+//   Layer 3: Application .eq() → explicit filtering (what this demo shows)
+//
+// WHY THIS IS THE RIGHT DEMO APPROACH:
+//   - No auth flow needed → client can test with curl immediately
+//   - The RLS policies exist and are correct → just need JWT config
+//   - The explicit filters make isolation VISIBLE in the code review
+//   - Zero code changes needed to activate RLS — just swap clients
 // ============================================================
 
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
@@ -30,6 +48,9 @@ function getEnvVar(name: string): string {
 /**
  * Creates an anonymous Supabase client that respects RLS policies.
  * Used for public-facing reads where no elevated access is needed.
+ *
+ * In production, this would be the primary client. With proper JWT
+ * configuration, RLS policies handle all tenant filtering automatically.
  */
 export function createAnonClient(): SupabaseClient {
   return createClient(
@@ -40,9 +61,17 @@ export function createAnonClient(): SupabaseClient {
 
 /**
  * Creates a service role client that bypasses RLS entirely.
- * Used for operations where no user context exists (e.g., webhook processing,
- * tenant resolution). Every query using this client MUST include explicit
- * tenant filtering via .eq('tenant_id', tenantId).
+ *
+ * SECURITY: This client has god-mode access to the database.
+ * It should ONLY be used in two scenarios:
+ *   1. Webhook processing — where no user JWT exists (Plaid doesn't
+ *      know about our auth system)
+ *   2. Tenant resolution — looking up which tenant owns a Plaid item
+ *      before we have tenant context
+ *
+ * Every query using this client MUST include explicit tenant filtering
+ * via .eq('tenant_id', tenantId). Failing to do so would expose data
+ * across tenants.
  */
 export function createServiceClient(): SupabaseClient {
   return createClient(
@@ -53,7 +82,10 @@ export function createServiceClient(): SupabaseClient {
 
 /**
  * Tenant-scoped context wrapper.
- * Returns the service client paired with a tenantId for explicit filtering.
+ * Pairs the service client with a tenantId so that every function
+ * that takes a TenantSupabaseContext has the tenant ID available
+ * for .eq() calls. This makes it impossible to accidentally forget
+ * the tenant filter — the context carries it everywhere.
  *
  * Usage pattern:
  *   const ctx = createTenantContext('tenant-uuid');

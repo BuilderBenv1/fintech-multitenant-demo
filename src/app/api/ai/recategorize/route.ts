@@ -1,19 +1,38 @@
 // ============================================================
 // POST /api/ai/recategorize — AI-powered transaction recategorization
 // ============================================================
-// Creates a PROPOSAL for recategorizing transactions — does NOT
-// mutate any data. The proposal must be explicitly confirmed via
-// /api/ai/confirm before changes are applied.
 //
-// This "propose-then-confirm" pattern ensures:
-// 1. Human-in-the-loop oversight for AI-driven mutations
-// 2. Full auditability of what was proposed vs. what was executed
-// 3. A 15-minute expiry window to prevent stale proposals
+// CRITICAL ARCHITECTURAL PRINCIPLE:
+// This endpoint is READ-ONLY. The AI can read deterministic data
+// (transactions) and propose changes, but it NEVER directly
+// modifies the database. All writes go through /api/ai/confirm
+// where the user explicitly approves the changes.
 //
-// GUARDRAIL LAYERS:
-// 1. System prompt constrains allowed categories and behavior
-// 2. Forced tool_choice prevents freeform text responses
-// 3. Post-response validation filters out hallucinated IDs/categories
+// This separation is non-negotiable for a financial application:
+//   - Deterministic data (transactions, balances) = source of truth
+//   - AI layer = reads data, proposes actions, cites real records
+//   - User confirmation = required before any write operation
+//
+// REQUEST FLOW:
+//   1. Validate tenant (x-tenant-id header)
+//   2. Fetch requested transactions WITH tenant isolation filter
+//   3. Cross-tenant check: if any IDs don't belong to this tenant → 403
+//   4. Send transaction data to Claude for analysis (read-only)
+//   5. Validate AI response against real data (guardrail layer 3)
+//   6. Store proposal in ai_action_proposals (status: 'pending')
+//   7. Return proposal to client — NO data has been mutated
+//
+// The response includes:
+//   - proposal_id: UUID to pass to /api/ai/confirm
+//   - changes: array of {transaction_id, current_category, proposed_category,
+//     confidence, reasoning} — every change CITES the real transaction
+//   - expires_at: 15-minute TTL to prevent stale proposals
+//   - model_used: which AI model generated this (for traceability)
+//
+// GUARDRAIL LAYERS (see lib/openai.ts for details):
+//   Layer 1: System prompt constrains allowed categories and behavior
+//   Layer 2: Forced tool_choice prevents freeform text responses
+//   Layer 3: Post-response validation filters hallucinated IDs/categories
 // ============================================================
 
 import { NextResponse } from 'next/server';

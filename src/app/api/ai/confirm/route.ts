@@ -1,16 +1,41 @@
 // ============================================================
 // POST /api/ai/confirm — Confirm and execute an AI proposal
 // ============================================================
-// Applies the changes from a previously created proposal.
-// This is the second step in the "propose-then-confirm" pattern:
-//   1. /api/ai/recategorize → creates a proposal (read-only)
-//   2. /api/ai/confirm → executes the proposal (mutates data)
 //
-// The confirmation flow enforces:
-// - Expiry check: proposals older than 15 minutes are rejected (410)
-// - Idempotency: already-confirmed proposals return 409
-// - Audit trail: every execution is recorded in ai_action_executions
-// - Tenant isolation: proposals are scoped to the requesting tenant
+// USER CONFIRMATION FLOW:
+// This is the ONLY endpoint that writes to deterministic data
+// (the transactions table). It implements the critical requirement
+// that "users must explicitly approve any action that changes
+// their data."
+//
+// The full pipeline:
+//   1. /api/ai/recategorize → AI reads data, proposes changes
+//   2. Frontend shows proposal to user with "Confirm" button
+//   3. User clicks "Confirm" → this endpoint executes changes
+//   4. Each change is recorded in ai_action_executions (audit trail)
+//   5. Proposal is marked 'confirmed' with timestamp
+//
+// SAFETY CHECKS BEFORE EXECUTION:
+//   - Tenant isolation: proposal must belong to requesting tenant
+//   - Expiry: proposals older than 15 minutes are rejected (410 Gone)
+//     This prevents stale proposals from executing against data that
+//     may have changed since the proposal was created.
+//   - Idempotency: already-confirmed proposals return 409 Conflict
+//     Confirming the same proposal twice doesn't double-apply changes.
+//   - Fail-fast: if any transaction update fails, the entire
+//     operation stops and returns an error (no partial execution)
+//
+// AUDIT TRAIL:
+//   After successful execution, createExecution() writes to
+//   ai_action_executions with a before/after snapshot of every
+//   changed field. This creates the complete chain:
+//     proposal (AI suggested) → execution (user confirmed) → changes (what happened)
+//
+// PRODUCTION EXTENSION:
+//   In the real app, this endpoint would also:
+//   - Notify the frontend via Supabase Realtime that data changed
+//   - Invalidate any cached aggregations (cash flow, spending summaries)
+//   - Send a push notification: "Your transactions were recategorized"
 // ============================================================
 
 import { NextResponse } from 'next/server';
